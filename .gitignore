@@ -1,6 +1,10 @@
 .venv/
 cache/
+cache_large/
 outputs/*.parquet
+outputs_large/*.parquet
 .ipynb_checkpoints/
 __pycache__/
 .DS_Store
+smoke_car_paths.png
+run_*.log
