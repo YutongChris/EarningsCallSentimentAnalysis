@@ -1,0 +1,4 @@
+[Sat Dec 19 19:23:28 EST 2026] notebook 1 finished, starting MHA training
+[NbConvertApp] Converting notebook mha_sentiment_training.ipynb to notebook
+[IPKernelApp] WARNING | Kernel is running over TCP without encryption. All communication (including code and outputs) is sent in plain text and is susceptible to eavesdropping. Use IPC transport or launch with kernel manager-provisioned CurveZMQ keys to enable transport encryption.
+[NbConvertApp] Writing 309519 bytes to mha_sentiment_training.ipynb

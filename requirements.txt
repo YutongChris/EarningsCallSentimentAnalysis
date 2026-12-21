@@ -8,5 +8,8 @@ pyarrow
 tqdm
 yfinance>=0.2.40
 datasets>=2.18
-transformers>=4.40
+transformers>=4.51
+sentence-transformers>=3.0
 torch
+kagglehub
+ipywidgets

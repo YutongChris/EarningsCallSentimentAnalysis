@@ -55,8 +55,9 @@ class Config:
     hf_dataset: str = "kurry/sp500_earnings_transcripts"
 
     # universe / sample
-    universe: str = "internet"               # "internet" (ticker_csv) | "all"
+    universe: str = "internet"               # "internet" (ticker_csv) | "all" | "list" (ticker_list)
     max_tickers_if_all: Optional[int] = None # subsample when universe="all"
+    ticker_list: Optional[list] = None       # used when universe="list"
     start_year: int = 2010
     end_year: int = 2025
     min_transcript_chars: int = 3000
@@ -101,6 +102,35 @@ def load_universe(cfg: Config) -> list[str]:
     return sorted({TICKER_ALIASES.get(x, x) for x in t})
 
 
+def pick_universe(cfg: Config, n_new: int = 90, min_calls: int = 40, seed: int = 0,
+                  base: Optional[Sequence[str]] = None) -> pd.DataFrame:
+    """
+    Original firms (default: the internet list) + `n_new` randomly drawn firms from the
+    transcript dataset with at least `min_calls` calls in [start_year, end_year].
+    Returns DataFrame(ticker, group in {"original", "new"}, n_calls).
+    """
+    if cfg.transcripts_path:
+        p = cfg.transcripts_path
+        raw = pd.read_parquet(p, columns=None) if p.endswith(".parquet") else pd.read_csv(p)
+        raw = raw.rename(columns={"symbol": "ticker"})[["ticker", "date"]]
+    else:
+        from datasets import load_dataset
+        ds = load_dataset(cfg.hf_dataset, split="train")
+        raw = ds.select_columns(["symbol", "date"]).to_pandas().rename(columns={"symbol": "ticker"})
+    raw["ticker"] = raw["ticker"].astype(str).str.upper().map(lambda x: TICKER_ALIASES.get(x, x))
+    yr = pd.to_datetime(raw["date"], errors="coerce").dt.year
+    raw = raw[(yr >= cfg.start_year) & (yr <= cfg.end_year)]
+    counts = raw.groupby("ticker").size()
+    base = list(base) if base is not None else load_universe(cfg)
+    orig = [t for t in base if t in counts.index]
+    pool = sorted(t for t, n in counts.items() if n >= min_calls and t not in set(base))
+    rng = np.random.default_rng(seed)
+    new = list(rng.choice(pool, size=min(n_new, len(pool)), replace=False)) if pool else []
+    out = pd.DataFrame({"ticker": orig + new, "group": ["original"] * len(orig) + ["new"] * len(new)})
+    out["n_calls"] = out["ticker"].map(counts).astype(int)
+    return out
+
+
 def _classify_timing(ts: pd.Timestamp) -> str:
     """Call time (assumed US/Eastern) -> 'pre' | 'during' | 'post' | 'unknown'."""
     if pd.isna(ts):
@@ -134,8 +164,9 @@ def load_transcripts(cfg: Config) -> pd.DataFrame:
     else:
         from datasets import load_dataset  # pip install datasets
         ds = load_dataset(cfg.hf_dataset, split="train")
-        if cfg.universe == "internet":
-            keep = set(load_universe(cfg))
+        if cfg.universe in ("internet", "list"):
+            keep = set(load_universe(cfg)) if cfg.universe == "internet" else set(cfg.ticker_list)
+            keep |= {k for k, v in TICKER_ALIASES.items() if v in keep}
             ds = ds.filter(lambda s: s in keep, input_columns="symbol")
         cols = [c for c in ["symbol", "date", "content", "structured_content",
                             "year", "quarter"] if c in ds.column_names]
@@ -152,6 +183,8 @@ def load_transcripts(cfg: Config) -> pd.DataFrame:
     df = df[df["text"].str.len() >= cfg.min_transcript_chars]
     df = df[(df.call_dt.dt.year >= cfg.start_year) & (df.call_dt.dt.year <= cfg.end_year)]
 
+    if cfg.universe == "list" and cfg.ticker_list:
+        df = df[df["ticker"].isin(set(cfg.ticker_list))]
     if cfg.universe == "all" and cfg.max_tickers_if_all:
         rng = np.random.default_rng(cfg.seed)
         tick = df["ticker"].unique()
@@ -173,11 +206,16 @@ def load_transcripts(cfg: Config) -> pd.DataFrame:
 # ---------------------------------------------------------------------------
 # 2. Text processing + sentiment
 # ---------------------------------------------------------------------------
-_QA_MARKERS = re.compile(
-    r"(question[- ]and[- ]answer|questions?[- ]and[- ]answers?|\bQ\s?&\s?A\b|"
-    r"open (?:up )?the (?:call|line|lines|floor) (?:up )?(?:for|to) (?:your )?questions|"
-    r"(?:our|your|the) first question|take (?:your|our) first question|"
-    r"begin the question)", re.IGNORECASE)
+# Strong markers = the operator actually taking the first question.
+# (Weak phrases like "a question-and-answer session will follow" appear in the
+#  intro and must NOT trigger the split.)
+_QA_START = re.compile(
+    r"(first question|our next question|question (?:comes|is coming) from|"
+    r"questions? (?:will )?come[s]? from|from the line of|your line is (?:now )?open|"
+    r"please go ahead with your question|we will now (?:begin|open|take) (?:the )?(?:question|q\s?&\s?a)|"
+    r"(?:begin|open|start) (?:the )?(?:question[- ]and[- ]answer|q\s?&\s?a)(?: session| portion)?(?: now)?\.)",
+    re.IGNORECASE)
+_QA_WEAK_FUTURE = re.compile(r"(will follow|followed by|later|after (?:our|the) (?:prepared|remarks))", re.IGNORECASE)
 
 _BOILERPLATE = re.compile(
     r"(forward[- ]looking|safe harbor|risk factors|non-gaap|reconciliation|"
@@ -187,32 +225,41 @@ _BOILERPLATE = re.compile(
 _SENT_SPLIT = re.compile(r"(?<=[.!?])\s+(?=[A-Z0-9\"'])")
 
 
+def _is_qa_start(txt: str) -> bool:
+    m = _QA_START.search(txt)
+    return bool(m) and not _QA_WEAK_FUTURE.search(txt[max(0, m.start() - 80): m.end() + 80])
+
+
 def split_sections(text: str, turns=None) -> tuple[str, str]:
-    """Split a transcript into (prepared remarks, Q&A)."""
+    """
+    Split a transcript into (prepared remarks, Q&A).
+    Q&A starts at the first operator/moderator turn that actually hands over the
+    first question, and only after at least ~1,500 characters of management remarks.
+    """
     if turns is not None and len(turns) > 3:
         try:
             turns = list(turns)
-            n = len(turns)
+            seen = 0
             for i, t in enumerate(turns):
                 spk = str(t.get("speaker", "")).lower()
                 txt = str(t.get("text", ""))
-                if i > 1 and "operator" in spk and _QA_MARKERS.search(txt):
+                is_op = "operator" in spk or "moderator" in spk
+                if is_op and seen >= 1500 and _is_qa_start(txt):
                     body = lambda ts: " ".join(str(x.get("text", "")) for x in ts
                                                if "operator" not in str(x.get("speaker", "")).lower())
                     return body(turns[:i]), body(turns[i:])
-            # no operator marker -> fall back to raw text
+                if not is_op:
+                    seen += len(txt)
             text = " ".join(str(t.get("text", "")) for t in turns) or text
         except Exception:
             pass
-    m = None
-    start = int(len(text) * 0.15)          # Q&A never starts in the first 15%
-    for mm in _QA_MARKERS.finditer(text):
-        if mm.start() >= start:
-            m = mm
-            break
-    if m is None:
-        return text, ""
-    return text[:m.start()], text[m.start():]
+    start = max(1500, int(len(text) * 0.15))      # Q&A never starts in the first 15%
+    for mm in _QA_START.finditer(text):
+        if mm.start() >= start and _is_qa_start(text[max(0, mm.start() - 100): mm.end() + 100]):
+            cut = text.rfind(". ", 0, mm.start())   # back up to the start of that sentence
+            cut = cut + 2 if cut > start - 200 else mm.start()
+            return text[:cut], text[cut:]
+    return text, ""
 
 
 def to_sentences(text: str, min_words: int = 6) -> list[str]:
@@ -261,7 +308,105 @@ class FinBertScorer:
         return probs
 
 
+_TITLE_CEO = re.compile(r"(chief executive|\bCEO\b|founder|chairman and chief)", re.IGNORECASE)
+_TITLE_CFO = re.compile(r"(chief financial|\bCFO\b|finance chief|treasurer)", re.IGNORECASE)
+_ANALYST_INTRO = re.compile(
+    r"(?:question|line)\s+(?:comes|is|will come|is coming)?\s*(?:from|of)\s+(?:the line of\s+)?"
+    r"([A-Z][\w'.-]+(?:\s+[A-Z][\w'.-]+){0,3})", re.IGNORECASE)
+
+
+def _last_name(name: str) -> str:
+    toks = [t for t in re.split(r"[\s,\-]+", re.sub(r"\(.*?\)", "", name)) if t and t[0].isalpha()]
+    return toks[-1].lower() if toks else ""
+
+
+def call_segments(text: str, turns=None) -> list[tuple[str, frozenset]]:
+    """
+    Split a call into ordered text pieces tagged by who is speaking:
+        prep      management prepared remarks
+        mgmt_qa   management answers in Q&A
+        analyst   analyst questions in Q&A
+        qa        everything (non-operator) in Q&A
+        mgmt      prep + mgmt_qa
+        ceo / cfo when the speaker's title can be identified
+    Without speaker turns, falls back to (prep, qa) only.
+    """
+    if turns is None or len(turns) <= 3:
+        prep, qa = split_sections(text, None)
+        out = [(prep, frozenset({"prep", "mgmt"}))]
+        if qa:
+            out.append((qa, frozenset({"qa"})))
+        return out
+    try:
+        turns = [{"speaker": str(t.get("speaker", "")), "text": str(t.get("text", ""))} for t in list(turns)]
+    except Exception:
+        return call_segments(" ".join(map(str, turns)), None)
+    is_op = lambda spk: ("operator" in spk.lower()) or ("moderator" in spk.lower())
+    # locate Q&A start (same rule as split_sections)
+    i_qa, seen = len(turns), 0
+    for i, t in enumerate(turns):
+        if is_op(t["speaker"]) and seen >= 1500 and _is_qa_start(t["text"]):
+            i_qa = i
+            break
+        if not is_op(t["speaker"]):
+            seen += len(t["text"])
+    prep_turns, qa_turns = turns[:i_qa], turns[i_qa:]
+    mgmt = {t["speaker"] for t in prep_turns if not is_op(t["speaker"])}
+    # analysts: named by the operator, or asking questions while not in management
+    op_text = " ".join(t["text"] for t in qa_turns if is_op(t["speaker"]))
+    analyst_last = {_last_name(m.group(1)) for m in _ANALYST_INTRO.finditer(op_text)}
+    analysts = set()
+    for t in qa_turns:
+        spk = t["speaker"]
+        if is_op(spk) or spk in mgmt:
+            continue
+        if _last_name(spk) in analyst_last or "analyst" in spk.lower():
+            analysts.add(spk)
+    for t in qa_turns:                                   # unnamed non-mgmt speakers asking questions
+        spk = t["speaker"]
+        if not is_op(spk) and spk not in mgmt and spk not in analysts and "?" in t["text"]:
+            analysts.add(spk)
+    # titles: from the speaker string itself, else from the intro text near the last name
+    intro = " ".join(t["text"] for t in prep_turns[:4])
+    role = {}
+    for spk in mgmt | {t["speaker"] for t in qa_turns if not is_op(t["speaker"]) and t["speaker"] not in analysts}:
+        if _TITLE_CEO.search(spk):
+            role[spk] = "ceo"; continue
+        if _TITLE_CFO.search(spk):
+            role[spk] = "cfo"; continue
+        ln = _last_name(spk)
+        if len(ln) < 2:
+            continue
+        for m in re.finditer(r"\b" + re.escape(ln) + r"\b", intro, re.IGNORECASE):
+            ctx = intro[m.end(): m.end() + 90]
+            mc, mf = _TITLE_CEO.search(ctx), _TITLE_CFO.search(ctx)
+            if mc or mf:                                   # the title closest to the name wins
+                role[spk] = "ceo" if (mc and (not mf or mc.start() < mf.start())) else "cfo"
+                break
+    out = []
+    for t in prep_turns:
+        if is_op(t["speaker"]):
+            continue
+        tags = {"prep", "mgmt"} | ({role[t["speaker"]]} if t["speaker"] in role else set())
+        out.append((t["text"], frozenset(tags)))
+    for t in qa_turns:
+        spk = t["speaker"]
+        if is_op(spk):
+            continue
+        if spk in analysts:
+            tags = {"qa", "analyst"}
+        else:
+            tags = {"qa", "mgmt_qa", "mgmt"} | ({role[spk]} if spk in role else set())
+        out.append((t["text"], frozenset(tags)))
+    return out
+
+
+SEGMENT_TAGS = ["prep", "qa", "mgmt", "mgmt_qa", "analyst", "ceo", "cfo"]
+_COLNAME = {"mgmt_qa": "mgmtqa"}
+
+
 def _aggregate(probs: np.ndarray, prefix: str) -> dict:
+    prefix = _COLNAME.get(prefix, prefix)
     if len(probs) == 0:
         return {f"{prefix}_tone": np.nan, f"{prefix}_net": np.nan,
                 f"{prefix}_neg": np.nan, f"{prefix}_n": 0}
@@ -275,18 +420,34 @@ def _aggregate(probs: np.ndarray, prefix: str) -> dict:
     }
 
 
+def call_sentences(text, turns, cfg: Config, rng) -> tuple[list[str], list[frozenset]]:
+    """Sentences of a call (in order) with speaker tags; optional random subsample."""
+    sents, tags = [], []
+    for piece, tg in call_segments(text, turns):
+        for s in to_sentences(piece, cfg.min_sentence_words):
+            sents.append(s); tags.append(tg)
+    k = cfg.max_sentences_per_call
+    if k and len(sents) > k:
+        keep = np.sort(rng.choice(len(sents), k, replace=False))     # keeps original order
+        sents = [sents[i] for i in keep]; tags = [tags[i] for i in keep]
+    return sents, tags
+
+
 def score_calls(calls: pd.DataFrame, cfg: Config,
                 scorer: Optional[Callable[[Sequence[str]], np.ndarray]] = None,
-                save_every: int = 25) -> pd.DataFrame:
+                cache_name: str = "sentiment.parquet", save_every: int = 25) -> pd.DataFrame:
     """
-    Sentence-level scoring -> one row per call. Cached in cache/sentiment.parquet
-    and resumable (already scored call_ids are skipped).
+    Sentence-level scoring -> one row per call, overall and by speaker group
+    (all / prep / qa / mgmt / mgmtqa / analyst / ceo / cfo). Cached in
+    cache/<cache_name> and resumable (already scored call_ids are skipped).
 
-    `scorer` can be any callable list[str] -> (n,3) [pos,neg,neu] probabilities,
-    e.g. a wrapper around your own Multi-Head-Attention classifier.
+    `scorer`: any callable list[str] -> (n,3) [pos,neg,neu] probabilities
+    (FinBERT by default; see mha_sentiment.py / llm_sentiment.py for others).
+    It is called once per contiguous speaker block, so chunk-based scorers
+    never mix management and analyst text.
     """
     from tqdm.auto import tqdm
-    path = os.path.join(cfg.cache_dir, "sentiment.parquet")
+    path = os.path.join(cfg.cache_dir, cache_name)
     done = pd.read_parquet(path) if os.path.exists(path) else pd.DataFrame(columns=["call_id"])
     todo = calls[~calls["call_id"].isin(set(done["call_id"]))]
     if len(todo) == 0:
@@ -302,21 +463,24 @@ def score_calls(calls: pd.DataFrame, cfg: Config,
             done.to_parquet(path, index=False)
             rows = []
 
-    for _, r in tqdm(todo.iterrows(), total=len(todo), desc="scoring calls"):
-        prep, qa = split_sections(r["text"], r["turns"])
-        s_prep = to_sentences(prep, cfg.min_sentence_words)
-        s_qa = to_sentences(qa, cfg.min_sentence_words)
-        k = cfg.max_sentences_per_call
-        if k and len(s_prep) + len(s_qa) > k:          # proportional subsample
-            frac = k / (len(s_prep) + len(s_qa))
-            s_prep = list(rng.choice(s_prep, max(1, int(len(s_prep) * frac)), replace=False)) if s_prep else []
-            s_qa = list(rng.choice(s_qa, max(1, int(len(s_qa) * frac)), replace=False)) if s_qa else []
-        p = scorer(s_prep + s_qa)
-        pp, pq = p[:len(s_prep)], p[len(s_prep):]
+    for _, r in tqdm(todo.iterrows(), total=len(todo), desc=f"scoring calls -> {cache_name}"):
+        sents, tags = call_sentences(r["text"], r["turns"], cfg, rng)
+        probs = np.zeros((len(sents), 3))
+        # score contiguous blocks with the same primary role
+        primary = ["analyst" if "analyst" in t else "mgmt_qa" if "mgmt_qa" in t else
+                   "prep" if "prep" in t else "qa" for t in tags]
+        i = 0
+        while i < len(sents):
+            j = i
+            while j < len(sents) and primary[j] == primary[i]:
+                j += 1
+            probs[i:j] = scorer(sents[i:j])
+            i = j
         row = {"call_id": r["call_id"]}
-        row.update(_aggregate(p, "all"))
-        row.update(_aggregate(pp, "prep"))
-        row.update(_aggregate(pq, "qa"))
+        row.update(_aggregate(probs, "all"))
+        for tg in SEGMENT_TAGS:
+            idx = [k for k, t in enumerate(tags) if tg in t]
+            row.update(_aggregate(probs[idx], tg))
         rows.append(row)
         if len(rows) >= save_every:
             flush()
@@ -327,37 +491,64 @@ def score_calls(calls: pd.DataFrame, cfg: Config,
 # ---------------------------------------------------------------------------
 # 3. Prices
 # ---------------------------------------------------------------------------
-def download_prices(tickers: Sequence[str], start, end, cfg: Config) -> pd.DataFrame:
-    """Wide DataFrame of adjusted closes (index = trading days). Cached."""
-    path = os.path.join(cfg.cache_dir, "prices.parquet")
-    want = sorted(set(tickers) | {cfg.benchmark})
-    if os.path.exists(path):
-        px = pd.read_parquet(path)
-        if set(want) <= set(px.columns):
-            return px[want]
+def _download_ohlc(want, start, end, cfg: Config):
     import yfinance as yf
-    frames = []
+    closes, opens = [], []
     for i in range(0, len(want), 20):
         chunk = want[i:i + 20]
         d = yf.download(chunk, start=start, end=end, auto_adjust=True,
-                        progress=False, group_by="column", threads=True)
-        c = d["Close"] if isinstance(d.columns, pd.MultiIndex) else d[["Close"]].rename(columns={"Close": chunk[0]})
-        frames.append(c)
-    px = pd.concat(frames, axis=1)
-    px = px.loc[:, ~px.columns.duplicated()].sort_index()
-    px.index = pd.to_datetime(px.index).tz_localize(None).normalize()
+                        progress=False, group_by="column", threads=False)
+        if isinstance(d.columns, pd.MultiIndex):
+            closes.append(d["Close"]); opens.append(d["Open"])
+        else:
+            closes.append(d[["Close"]].rename(columns={"Close": chunk[0]}))
+            opens.append(d[["Open"]].rename(columns={"Open": chunk[0]}))
+    out = []
+    for frames in (closes, opens):
+        x = pd.concat(frames, axis=1)
+        x = x.loc[:, ~x.columns.duplicated()].sort_index()
+        x.index = pd.to_datetime(x.index).tz_localize(None).normalize()
+        out.append(x)
+    return out
+
+
+def download_prices(tickers: Sequence[str], start, end, cfg: Config, retries: int = 2):
+    """
+    Adjusted daily closes AND opens (wide DataFrames, index = trading days).
+    Cached in cache/prices.parquet and cache/opens.parquet.
+    Returns (closes, opens).  Failed tickers are retried (yfinance's
+    "database is locked" error is transient).
+    """
+    pc, po = os.path.join(cfg.cache_dir, "prices.parquet"), os.path.join(cfg.cache_dir, "opens.parquet")
+    want = sorted(set(tickers) | {cfg.benchmark})
+    if os.path.exists(pc) and os.path.exists(po):
+        px, op = pd.read_parquet(pc), pd.read_parquet(po)
+        if set(want) <= set(px.columns):
+            return px[want], op[want]
+    px, op = _download_ohlc(want, start, end, cfg)
+    for _ in range(retries):
+        bad = [t for t in want if t not in px.columns or px[t].notna().sum() < 100]
+        if not bad:
+            break
+        import time; time.sleep(3)
+        c2, o2 = _download_ohlc(bad, start, end, cfg)
+        for t in bad:
+            if t in c2.columns and c2[t].notna().sum() >= 100:
+                px[t], op[t] = c2[t], o2[t]
     missing = [t for t in want if t not in px.columns or px[t].notna().sum() < 100]
     if missing:
         print("No / too little price data (dropped):", missing)
-    px = px[[t for t in want if t not in missing]]
-    px.to_parquet(path)
-    return px
+    keep = [t for t in want if t not in missing]
+    px, op = px[keep], op.reindex(columns=keep)
+    px.to_parquet(pc); op.to_parquet(po)
+    return px, op
 
 
 # ---------------------------------------------------------------------------
 # 4. Event alignment, abnormal returns, targets, controls
 # ---------------------------------------------------------------------------
-def build_events(calls: pd.DataFrame, px: pd.DataFrame, cfg: Config) -> pd.DataFrame:
+def build_events(calls: pd.DataFrame, px: pd.DataFrame, cfg: Config,
+                 opens: Optional[pd.DataFrame] = None) -> pd.DataFrame:
     """
     For each call: reaction day r =
         first trading day >= call date   if the call is pre-market / during market
@@ -370,6 +561,12 @@ def build_events(calls: pd.DataFrame, px: pd.DataFrame, cfg: Config) -> pd.DataF
     Targets (log, abnormal):
         car_5d    = sum AR over [r, r+4]    5-day reaction incl. announcement day
         car_drift = sum AR over [r+1, r+5]  5 days *after* the reaction day (tradable)
+        gap_ar    = abnormal overnight return close(r-1) -> open(r)
+                    (mostly the reaction to the EPS press release)
+        car_open5 = abnormal return open(r) -> close(r+4)        [needs opens]
+                    only for calls held *before* the open of r (pre-market / after-hours);
+                    measures what the call adds beyond the press-release jump,
+                    and is tradable at the open.
     Controls (known at close of r-1):
         mom_20  abnormal return over [r-20, r-1]
         vol_60  daily return volatility over [r-60, r-1]
@@ -377,6 +574,12 @@ def build_events(calls: pd.DataFrame, px: pd.DataFrame, cfg: Config) -> pd.DataF
     """
     H = cfg.horizon
     lr = np.log(px).diff()
+    C = px.values
+    use_open = opens is not None
+    if use_open:
+        O = opens.reindex(index=px.index, columns=px.columns).values
+        col = {t: j for j, t in enumerate(px.columns)}
+        jm = col[cfg.benchmark]
     days = lr.index.values
     m = lr[cfg.benchmark].values
     out = []
@@ -402,6 +605,13 @@ def build_events(calls: pd.DataFrame, px: pd.DataFrame, cfg: Config) -> pd.DataF
             continue
         raw = ar[i_r - 5: min(i_r + 11, len(days))]
         path = np.r_[np.nancumsum(raw), np.full(16 - len(raw), np.nan)]
+        gap_ar = car_open5 = np.nan
+        if use_open and timing in ("pre", "post"):
+            j = col[t]
+            o_s, o_m = O[i_r, j], O[i_r, jm]
+            if o_s > 0 and o_m > 0 and not np.isnan(o_s + o_m):
+                gap_ar = (np.log(o_s / C[i_r - 1, j]) - beta * np.log(o_m / C[i_r - 1, jm]))
+                car_open5 = (np.log(C[i_r + H - 1, j] / o_s) - beta * np.log(C[i_r + H - 1, jm] / o_m))
         out.append({
             "call_id": c["call_id"], "ticker": t, "call_dt": c["call_dt"],
             "timing": c["timing"], "reaction_day": pd.Timestamp(days[i_r]),
@@ -409,6 +619,8 @@ def build_events(calls: pd.DataFrame, px: pd.DataFrame, cfg: Config) -> pd.DataF
             "car_5d": np.nansum(seg(0, H - 1)),
             "car_drift": np.nansum(seg(1, H)),
             "car_react": ar[i_r],
+            "gap_ar": gap_ar,
+            "car_open5": car_open5,
             "ret_5d": np.nansum(s[i_r: i_r + H]),
             "mom_20": np.nansum(seg(-20, -1)),
             "vol_60": np.nanstd(s[i_r - 60: i_r], ddof=1),
@@ -477,7 +689,8 @@ def make_panel(events: pd.DataFrame, sent: pd.DataFrame, cfg: Config,
                            direction="nearest", tolerance=pd.Timedelta(days=3))
         df["eps_surprise"] = df["eps_surprise"].clip(-1, 1)
         df = df.drop(columns=["call_dt_s"])
-    for tcol in ["car_5d", "car_drift", "car_react", "ret_5d"]:
+    for tcol in [c for c in ["car_5d", "car_drift", "car_react", "ret_5d", "gap_ar", "car_open5"]
+                 if c in df.columns and df[c].notna().any()]:
         lo, hi = df[tcol].quantile([cfg.winsor, 1 - cfg.winsor])
         df[tcol] = df[tcol].clip(lo, hi)
     for c in ["mom_20", "prev_car"]:
@@ -493,39 +706,64 @@ def _z(s: pd.Series) -> pd.Series:
     return (s - s.mean()) / s.std(ddof=0)
 
 
+def _ols(d: pd.DataFrame, target: str, controls: list[str], sent_vars: list[str],
+         time_fe=True, firm_fe=False, two_way=False):
+    """OLS on z-scored regressors; firm-clustered (or firm x quarter two-way) SEs."""
+    import statsmodels.formula.api as smf
+    d = d.copy()
+    for v in controls + sent_vars:
+        d[v + "_z"] = _z(d[v])
+    rhs = " + ".join([c + "_z" for c in controls + sent_vars]) or "1"
+    rhs += (" + C(yq)" if time_fe else "") + (" + C(ticker)" if firm_fe else "")
+    g1 = d["ticker"].astype("category").cat.codes.values
+    groups = np.column_stack([g1, d["yq"].astype("category").cat.codes.values]) if two_way else g1
+    return smf.ols(f"{target} ~ {rhs}", d).fit(cov_type="cluster", cov_kwds={"groups": groups})
+
+
+DEFAULT_SPECS = {
+    "tone (all)": ["all_tone"],
+    "tone change vs prev call": ["d_tone"],
+    "tone vs firm history": ["tone_vs_hist"],
+    "prepared + Q&A": ["prep_tone", "qa_tone"],
+    "net polar share": ["all_net"],
+}
+SPEAKER_SPECS = {
+    "management, prepared": ["prep_tone"],
+    "management, Q&A answers": ["mgmtqa_tone"],
+    "analyst questions": ["analyst_tone"],
+    "CEO": ["ceo_tone"],
+    "CFO": ["cfo_tone"],
+    "management + analysts jointly": ["mgmt_tone", "analyst_tone"],
+}
+
+
 def insample_tests(df: pd.DataFrame, target: str, controls: list[str], cfg: Config,
-                   sent_specs: Optional[dict] = None) -> pd.DataFrame:
+                   sent_specs: Optional[dict] = None, firm_fe: bool = False,
+                   two_way: bool = False) -> pd.DataFrame:
     """
-    Nested OLS with firm-clustered SEs:
+    Nested OLS, each spec on its own complete-case sample:
         M0:   target ~ controls (+ year-quarter FE)
         M_k:  M0 + sentiment spec k
     Sentiment variables are z-scored, so coefficients = return per 1 SD of sentiment.
+    Specs whose columns are missing/empty are skipped.
     """
-    import statsmodels.formula.api as smf
-    sent_specs = sent_specs or {
-        "tone (all)": ["all_tone"],
-        "tone change vs prev call": ["d_tone"],
-        "tone vs firm history": ["tone_vs_hist"],
-        "prepared + Q&A": ["prep_tone", "qa_tone"],
-        "net polar share": ["all_net"],
-    }
-    all_sent = sorted({v for vs in sent_specs.values() for v in vs})
-    d = df.dropna(subset=[target] + controls + all_sent).copy()
-    for v in all_sent + controls:
-        d[v + "_z"] = _z(d[v])
-    fe = " + C(yq)" if cfg.time_fe else ""
-    rhs0 = " + ".join(c + "_z" for c in controls) if controls else "1"
-    groups = d["ticker"].astype("category").cat.codes
-    fit = lambda f: smf.ols(f, d).fit(cov_type="cluster", cov_kwds={"groups": groups})
-    m0 = fit(f"{target} ~ {rhs0}{fe}")
+    sent_specs = sent_specs or DEFAULT_SPECS
+    kw = dict(time_fe=cfg.time_fe, firm_fe=firm_fe, two_way=two_way)
+    d0 = df.dropna(subset=[target] + controls)
+    m0 = _ols(d0, target, controls, [], **kw)
     rows = [{"spec": "baseline (controls only)", "n": int(m0.nobs), "adj_r2": m0.rsquared_adj,
              "r2": m0.rsquared}]
     for name, vs in sent_specs.items():
-        rhs = rhs0 + " + " + " + ".join(v + "_z" for v in vs)
-        m1 = fit(f"{target} ~ {rhs}{fe}")
+        if any(v not in df.columns for v in vs):
+            continue
+        d = df.dropna(subset=[target] + controls + vs)
+        if len(d) < 50 or any(d[v].std() == 0 for v in vs):
+            continue
+        b0 = _ols(d, target, controls, [], **kw)
+        m1 = _ols(d, target, controls, vs, **kw)
         wald = m1.wald_test(" , ".join(f"{v}_z = 0" for v in vs), scalar=True)
         row = {"spec": name, "n": int(m1.nobs), "adj_r2": m1.rsquared_adj, "r2": m1.rsquared,
-               "delta_r2": m1.rsquared - m0.rsquared, "joint_p": float(wald.pvalue)}
+               "delta_r2": m1.rsquared - b0.rsquared, "joint_p": float(np.squeeze(wald.pvalue))}
         for v in vs:
             row[f"{v}: coef(%/1SD)"] = 100 * m1.params[v + "_z"]
             row[f"{v}: t"] = m1.tvalues[v + "_z"]
@@ -534,11 +772,34 @@ def insample_tests(df: pd.DataFrame, target: str, controls: list[str], cfg: Conf
     return pd.DataFrame(rows)
 
 
+def robustness_table(df: pd.DataFrame, target: str, controls: list[str], sent_col: str,
+                     cfg: Config, extra_control: Optional[str] = "eps_surprise") -> pd.DataFrame:
+    """Coefficient on one sentiment variable under increasingly strict specifications."""
+    has_x = extra_control and extra_control in df.columns and df[extra_control].notna().mean() > 0.6
+    specs = [
+        ("baseline: quarter FE, firm-clustered", controls, dict(firm_fe=False, two_way=False)),
+        ("+ firm fixed effects", controls, dict(firm_fe=True, two_way=False)),
+        ("two-way clustered (firm x quarter)", controls, dict(firm_fe=False, two_way=True)),
+    ]
+    if has_x:
+        specs += [(f"+ {extra_control}", controls + [extra_control], dict(firm_fe=False, two_way=False)),
+                  (f"+ {extra_control} + firm FE + two-way", controls + [extra_control],
+                   dict(firm_fe=True, two_way=True))]
+    rows = []
+    for name, ctr, kw in specs:
+        d = df.dropna(subset=[target, sent_col] + ctr)
+        m = _ols(d, target, ctr, [sent_col], time_fe=cfg.time_fe, **kw)
+        rows.append({"specification": name, "n": int(m.nobs),
+                     "coef (%/1SD)": 100 * m.params[sent_col + "_z"],
+                     "t": m.tvalues[sent_col + "_z"], "p": m.pvalues[sent_col + "_z"]})
+    return pd.DataFrame(rows)
+
+
 # ---------------------------------------------------------------------------
 # 8. Walk-forward out-of-sample
 # ---------------------------------------------------------------------------
 def _wf_predictions(df, target, base_feats, sent_feats, first_test_year, sent_override=None):
-    from sklearn.linear_model import LinearRegression, LogisticRegression
+    from sklearn.linear_model import LogisticRegression, RidgeCV
     from sklearn.pipeline import make_pipeline
     from sklearn.preprocessing import StandardScaler
     years = sorted(df["year"].unique())
@@ -546,6 +807,7 @@ def _wf_predictions(df, target, base_feats, sent_feats, first_test_year, sent_ov
     X_sent = df[sent_feats].values if sent_override is None else sent_override
     Xb_all = df[base_feats].values if base_feats else np.zeros((len(df), 0))
     Xs_all = np.hstack([Xb_all, X_sent])
+    Xo_all = np.asarray(X_sent, dtype=float)
     y_all = df[target].values
     yr = df["year"].values
     for Y in [y for y in years if y >= first_test_year]:
@@ -553,14 +815,15 @@ def _wf_predictions(df, target, base_feats, sent_feats, first_test_year, sent_ov
         if tr.sum() < 100 or te.sum() == 0:
             continue
         ytr = y_all[tr]
-        p = {"idx": np.where(te)[0], "mean": np.full(te.sum(), ytr.mean())}
-        for tag, X in (("base", Xb_all), ("sent", Xs_all)):
+        p = {"idx": np.where(te)[0], "mean": np.full(te.sum(), ytr.mean()),
+             "const_prob": np.full(te.sum(), (ytr > 0).mean())}
+        for tag, X in (("base", Xb_all), ("sent", Xs_all), ("sonly", Xo_all)):
             if X.shape[1] == 0:
                 p[f"{tag}_reg"] = np.full(te.sum(), ytr.mean())
                 p[f"{tag}_prob"] = np.full(te.sum(), (ytr > 0).mean())
                 continue
-            reg = make_pipeline(StandardScaler(), LinearRegression()).fit(X[tr], ytr)
-            clf = make_pipeline(StandardScaler(), LogisticRegression(C=1.0, max_iter=1000)).fit(X[tr], ytr > 0)
+            reg = make_pipeline(StandardScaler(), RidgeCV(alphas=np.logspace(-2, 4, 13))).fit(X[tr], ytr)
+            clf = make_pipeline(StandardScaler(), LogisticRegression(C=0.1, max_iter=1000)).fit(X[tr], ytr > 0)
             p[f"{tag}_reg"] = reg.predict(X[te])
             p[f"{tag}_prob"] = clf.predict_proba(X[te])[:, 1]
         preds.append(pd.DataFrame(p))
@@ -575,8 +838,8 @@ def _oos_metrics(P: pd.DataFrame) -> dict:
     from sklearn.metrics import roc_auc_score
     y, up = P["y"].values, (P["y"].values > 0)
     sse0 = ((y - P["mean"]) ** 2).sum()
-    r = {}
-    for tag in ("base", "sent"):
+    r = {"const_acc": ((P["const_prob"].values > 0.5) == up).mean()}
+    for tag in ("base", "sent", "sonly"):
         f, pr = P[f"{tag}_reg"].values, P[f"{tag}_prob"].values
         r[f"{tag}_r2_oos"] = 1 - ((y - f) ** 2).sum() / sse0
         r[f"{tag}_ic"] = spearmanr(f, y).correlation if np.std(f) > 0 else 0.0
@@ -593,7 +856,11 @@ def walk_forward(df: pd.DataFrame, target: str, base_feats: list[str], sent_feat
                  cfg: Config) -> tuple[dict, pd.DataFrame]:
     """
     Expanding window: for each test year Y, fit on all calls before Y, predict year Y.
-    Baseline = price controls; augmented = controls + sentiment.
+    Models (Ridge for returns, L2-logistic for direction):
+        const = historical mean / majority class
+        base  = price controls
+        sent  = controls + sentiment          (the test: sent vs base)
+        sonly = sentiment alone               (diagnostic)
     Significance:
       * Clark-West (2007) test for nested-model MSE (one-sided)
       * McNemar exact test on direction classification
@@ -730,51 +997,113 @@ def plot_car_paths(d_grouped: pd.DataFrame, n_groups: int, path: str, title: str
 # ---------------------------------------------------------------------------
 # 11. Summary
 # ---------------------------------------------------------------------------
-def summarize(panel, insample, oos, perm, spreads, cfg: Config, target_main="car_5d") -> str:
+def summarize(panel, insample, oos, perm, spreads, cfg: Config, target_main="car_5d",
+              robust: Optional[pd.DataFrame] = None, model_name: str = "FinBERT",
+              write: bool = True) -> str:
     o, pm = oos[target_main], perm.get(target_main, {})
     ins = insample[target_main].set_index("spec").loc["tone (all)"]
     sig_in = ins["joint_p"] < 0.05
-    # primary (pre-specified) OOS test = permutation p of the accuracy lift; others are robustness
-    sig_oos = pm.get("perm_p_lift_acc", 1) < 0.05
+    sig_oos = pm.get("perm_p_lift_acc", 1) < 0.05     # primary, pre-specified OOS test
     n_calls, n_firms = len(panel), panel["ticker"].nunique()
     yrs = f"{panel.year.min()}-{panel.year.max()}"
     lines = [
-        "# Results summary", "",
+        f"# Results summary ({model_name})", "",
         f"Sample: {n_calls} earnings calls, {n_firms} firms, {yrs}. Benchmark {cfg.benchmark}.", "",
         f"## Target: {target_main}",
         f"In-sample: 1 SD higher tone -> {ins['all_tone: coef(%/1SD)']:+.2f}% 5-day CAR "
         f"(t={ins['all_tone: t']:.2f}, p={ins['all_tone: p']:.3f}); "
         f"incremental R^2 = {100 * ins['delta_r2']:.2f} pp over controls.",
-        f"Out-of-sample ({o['test_years']}, n={o['n_oos']}): direction accuracy "
-        f"{100 * o['base_acc']:.1f}% -> {100 * o['sent_acc']:.1f}% "
-        f"(lift {100 * o['lift_acc']:+.1f} pp, 95% CI [{100 * o['lift_acc_ci95'][0]:+.1f}, {100 * o['lift_acc_ci95'][1]:+.1f}], "
-        f"McNemar p={o['mcnemar_p']:.3f}, permutation p={pm.get('perm_p_lift_acc', float('nan')):.3f}); "
-        f"AUC {o['base_auc']:.3f} -> {o['sent_auc']:.3f}; "
-        f"R2_oos {100 * o['base_r2_oos']:.2f}% -> {100 * o['sent_r2_oos']:.2f}% (Clark-West p={o['cw_p']:.3f}).",
     ]
-    if "car_drift" in oos:
-        od, sd = oos["car_drift"], spreads.get("car_drift", {})
-        lines += ["", "## Post-reaction drift (car_drift, days +1..+5)",
-                  f"OOS accuracy lift {100 * od['lift_acc']:+.1f} pp (McNemar p={od['mcnemar_p']:.3f}); "
-                  f"High-minus-Low tercile spread {sd.get('hml_mean_pct', float('nan')):+.2f}% "
-                  f"(t={sd.get('t', float('nan')):.2f})."]
-    lines += ["", "## Resume sentence (pick the one that matches; numbers are filled in)"]
+    if robust is not None and len(robust):
+        r = robust.iloc[-1]
+        lines.append(f"Strictest specification ({r['specification']}): {r['coef (%/1SD)']:+.2f}% "
+                     f"(t={r['t']:.2f}, p={r['p']:.3f}, n={int(r['n'])}).")
+    lines.append(
+        f"Out-of-sample ({o['test_years']}, n={o['n_oos']}): direction accuracy const {100 * o['const_acc']:.1f}% | "
+        f"controls {100 * o['base_acc']:.1f}% | controls+sentiment {100 * o['sent_acc']:.1f}% "
+        f"(lift {100 * o['lift_acc']:+.1f} pp, 95% CI [{100 * o['lift_acc_ci95'][0]:+.1f}, {100 * o['lift_acc_ci95'][1]:+.1f}], "
+        f"permutation p={pm.get('perm_p_lift_acc', float('nan')):.3f}); "
+        f"IC {o['base_ic']:+.3f} -> {o['sent_ic']:+.3f} (permutation p={pm.get('perm_p_lift_ic', float('nan')):.3f}); "
+        f"R2_oos {100 * o['base_r2_oos']:.2f}% -> {100 * o['sent_r2_oos']:.2f}% (Clark-West p={o['cw_p']:.3f}).")
+    for tgt, label in (("car_open5", "Open-to-close after the press-release gap (car_open5)"),
+                       ("car_drift", "Post-reaction drift (car_drift, days +1..+5)")):
+        if tgt in oos and tgt in insample:
+            od, pd_ = oos[tgt], perm.get(tgt, {})
+            it = insample[tgt].set_index("spec")
+            if "tone (all)" in it.index:
+                ii = it.loc["tone (all)"]
+                lines += ["", f"## {label}",
+                          f"In-sample {ii['all_tone: coef(%/1SD)']:+.2f}%/1SD (t={ii['all_tone: t']:.2f}); "
+                          f"OOS accuracy lift {100 * od['lift_acc']:+.1f} pp (perm p={pd_.get('perm_p_lift_acc', float('nan')):.3f}); "
+                          f"High-minus-Low spread {spreads.get(tgt, {}).get('hml_mean_pct', float('nan')):+.2f}% "
+                          f"(t={spreads.get(tgt, {}).get('t', float('nan')):.2f})."]
+    lines += ["", "## Resume sentence (numbers filled in; pick and edit)"]
     if sig_oos:
         lines.append(
             f"Tested the marginal predictive power of earnings-call sentiment on 5-day abnormal returns across "
-            f"{n_calls:,} calls; adding sentiment to price-based controls lifted out-of-sample directional accuracy "
+            f"{n_calls:,} calls; adding {model_name} sentiment to price-based controls lifted out-of-sample directional accuracy "
             f"from {100 * o['base_acc']:.0f}% to {100 * o['sent_acc']:.0f}% (permutation p={pm.get('perm_p_lift_acc', float('nan')):.2f}).")
     elif sig_in:
         lines.append(
             f"Tested the marginal predictive power of earnings-call sentiment on 5-day abnormal returns across "
-            f"{n_calls:,} calls; a 1-SD rise in tone was associated with a {ins['all_tone: coef(%/1SD)']:+.1f}% CAR "
-            f"(t={ins['all_tone: t']:.1f}) beyond price controls, but the effect did not survive out-of-sample walk-forward tests.")
+            f"{n_calls:,} calls; a 1-SD rise in {model_name} tone added {ins['all_tone: coef(%/1SD)']:+.1f}% CAR "
+            f"(t={ins['all_tone: t']:.1f}) beyond price momentum and EPS surprise, but walk-forward and permutation tests "
+            f"showed no out-of-sample directional edge.")
     else:
         lines.append(
             f"Tested the marginal predictive power of earnings-call sentiment on 5-day abnormal returns across "
             f"{n_calls:,} calls with walk-forward and permutation tests; found no significant lift over price-based "
-            f"controls (OOS accuracy {100 * o['base_acc']:.0f}% vs {100 * o['sent_acc']:.0f}%), suggesting tone is largely priced in.")
+            f"controls, suggesting call tone is largely priced in.")
     txt = "\n".join(lines)
-    with open(os.path.join(cfg.out_dir, "summary.md"), "w") as f:
-        f.write(txt)
+    if write:
+        fn = "summary.md" if model_name == "FinBERT" else f"summary_{re.sub(r'[^A-Za-z0-9]+', '_', model_name)}.md"
+        with open(os.path.join(cfg.out_dir, fn), "w") as f:
+            f.write(txt)
     return txt
+
+
+# ---------------------------------------------------------------------------
+# 12. One-call test battery (used to compare sentiment models on identical tests)
+# ---------------------------------------------------------------------------
+def test_battery(events: pd.DataFrame, sent: pd.DataFrame, cfg: Config, controls: list[str],
+                 surprise: Optional[pd.DataFrame] = None, label: str = "FinBERT",
+                 targets: Sequence[str] = ("car_5d", "car_open5", "car_drift"),
+                 sent_feats: Sequence[str] = ("all_tone",), n_permutations: Optional[int] = None,
+                 verbose: bool = True) -> dict:
+    """Panel -> in-sample, robustness, speaker split, walk-forward, permutation, sorts, summary row."""
+    n_perm0 = cfg.n_permutations
+    if n_permutations is not None:
+        cfg.n_permutations = n_permutations
+    try:
+        panel = make_panel(events, sent, cfg, surprise)
+        sent_feats = list(sent_feats)
+        targets = [t for t in targets if t in panel.columns and panel[t].notna().sum() > 200]
+        R = {"label": label, "panel": panel, "insample": {}, "oos": {}, "perm": {}}
+        for t in targets:
+            R["insample"][t] = insample_tests(panel, t, controls, cfg)
+            R["oos"][t], _ = walk_forward(panel, t, controls, sent_feats, cfg)
+            R["perm"][t] = permutation_test(panel, t, controls, sent_feats, cfg, R["oos"][t])
+        R["robust"] = robustness_table(panel, "car_5d", controls, "all_tone", cfg)
+        R["speaker"] = insample_tests(panel, "car_5d", controls, cfg, sent_specs=SPEAKER_SPECS)
+        R["sort_table"], R["spreads"], R["sorted"] = portfolio_sort(panel, "all_tone", targets, 3)
+        R["summary"] = summarize(panel, R["insample"], R["oos"], R["perm"], R["spreads"], cfg,
+                                 robust=R["robust"], model_name=label)
+        ins = R["insample"]["car_5d"].set_index("spec").loc["tone (all)"]
+        o, pm, rb = R["oos"]["car_5d"], R["perm"]["car_5d"], R["robust"].iloc[-1]
+        row = {"model": label, "n_calls": len(panel),
+               "coef_car5d": ins["all_tone: coef(%/1SD)"], "t_car5d": ins["all_tone: t"],
+               "coef_strict": rb["coef (%/1SD)"], "t_strict": rb["t"],
+               "oos_acc_base": o["base_acc"], "oos_acc_sent": o["sent_acc"],
+               "perm_p_acc": pm["perm_p_lift_acc"], "ic_lift": o["lift_ic"], "perm_p_ic": pm["perm_p_lift_ic"]}
+        for t in ("car_open5", "car_drift"):
+            if t in R["insample"]:
+                it = R["insample"][t].set_index("spec")
+                if "tone (all)" in it.index:
+                    row[f"coef_{t}"] = it.loc["tone (all)", "all_tone: coef(%/1SD)"]
+                    row[f"t_{t}"] = it.loc["tone (all)", "all_tone: t"]
+        R["row"] = row
+        if verbose:
+            print(R["summary"])
+        return R
+    finally:
+        cfg.n_permutations = n_perm0

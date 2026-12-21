@@ -1,0 +1,1 @@
+MHA on Qwen3-Embedding-0.6B sentence embeddings: test accuracy 78.0% ± 2.9% (5 random splits, 400 articles) vs BiLSTM 81.8%, mean-embedding logistic regression 79.0%, FinBERT zero-shot 76.5%.
