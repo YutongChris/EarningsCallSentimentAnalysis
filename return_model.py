@@ -156,6 +156,47 @@ class ReturnAttentionModel(nn.Module):
 # ---------------------------------------------------------------------------
 # 3. Training
 # ---------------------------------------------------------------------------
+class PaddedCalls:
+    """
+    All calls pre-padded into one float16 tensor that lives on the training device
+    (e.g. ~2.8 GB for 5,000 calls x 256 sentences x 1024 dims on a 16 GB T4).
+    Batches are then pure GPU indexing -> tens of times faster than building them on the CPU.
+    """
+
+    def __init__(self, Es, Rs, max_len: int, device):
+        self.device = torch.device(device)
+        N, D = len(Es), Es[0].shape[1]
+        L = min(max_len, max(len(e) for e in Es))
+        self.max_len = L
+        try:
+            X = torch.zeros(N, L, D, dtype=torch.float16, device=self.device)
+        except RuntimeError:                              # not enough device memory -> keep on CPU
+            self.device = torch.device("cpu")
+            X = torch.zeros(N, L, D, dtype=torch.float16)
+        R = torch.zeros(N, L, dtype=torch.long)
+        lens = torch.zeros(N, dtype=torch.long)
+        for i, (e, r) in enumerate(zip(Es, Rs)):
+            n = min(len(e), L)
+            X[i, :n] = torch.from_numpy(np.asarray(e[:n], dtype=np.float16)).to(X.device)
+            R[i, :n] = torch.from_numpy(np.asarray(r[:n], dtype=np.int64))
+            lens[i] = n
+        self.X, self.R, self.lens = X, R.to(X.device), lens.to(X.device)
+        self.pos = torch.arange(L, device=X.device)
+
+    def __len__(self):
+        return self.X.shape[0]
+
+    def batch(self, idx, train: bool = False, sent_dropout: float = 0.0, gen=None):
+        ii = torch.as_tensor(np.asarray(idx), device=self.X.device)
+        x, r, n = self.X[ii].float(), self.R[ii], self.lens[ii]
+        mask = self.pos[None, :] >= n[:, None]                        # True = padding
+        if train and sent_dropout > 0:
+            drop = (torch.rand(mask.shape, device=self.X.device, generator=gen) < sent_dropout) & (n[:, None] > 4)
+            drop[:, 0] = False                                         # never drop every sentence
+            mask = mask | drop
+        return x, mask, r
+
+
 def _batch(Es, Rs, C, idx, max_len, train, rng, sent_dropout):
     seqs, rls = [], []
     for i in idx:
@@ -181,19 +222,31 @@ def _batch(Es, Rs, C, idx, max_len, train, rng, sent_dropout):
     return x, mask, roles, c
 
 
+def _get_batch(Es, Rs, C, idx, max_len, train, rng, sent_dropout, device, gen=None, Ct=None):
+    """Fast path for PaddedCalls (GPU indexing), slow path for lists of arrays."""
+    if isinstance(Es, PaddedCalls):
+        x, m, r = Es.batch(idx, train, sent_dropout, gen)
+        c = Ct[torch.as_tensor(np.asarray(idx), device=Ct.device)] if Ct is not None else None
+        return x.to(device), m.to(device), r.to(device), (c.to(device) if c is not None else None)
+    x, m, r, c = _batch(Es, Rs, C, idx, max_len, train, rng, sent_dropout)
+    return x.to(device), m.to(device), r.to(device), (c.to(device) if c is not None else None)
+
+
 @torch.no_grad()
-def predict_logits(model, Es, Rs, C, idx, device, max_len=256, bs=32):
+def predict_logits(model, Es, Rs, C, idx, device, max_len=256, bs=64):
     model.eval()
+    Ct = torch.as_tensor(C, dtype=torch.float32, device=Es.X.device) if (isinstance(Es, PaddedCalls) and C is not None) else None
     out = []
     for i in range(0, len(idx), bs):
-        x, m, r, c = _batch(Es, Rs, C, idx[i:i + bs], max_len, False, None, 0)
-        out.append(model(x.to(device), m.to(device), r.to(device),
-                         c.to(device) if c is not None else None).float().cpu().numpy())
+        x, m, r, c = _get_batch(Es, Rs, C, idx[i:i + bs], max_len, False, None, 0, device, None, Ct)
+        out.append(model(x, m, r, c).float().cpu().numpy())
     return np.concatenate(out) if out else np.zeros(0)
 
 
 def train_return_model(make_model, Es, Rs, C, y, i_fit, i_val, device, seed=0, epochs=150,
                        lr=3e-4, wd=5e-2, bs=16, patience=20, max_len=256, sent_dropout=0.15):
+    """Es/Rs: lists of per-call arrays, or a PaddedCalls object (then Rs is ignored)."""
+    seed = int(seed)
     torch.manual_seed(seed)
     rng = np.random.default_rng(seed)
     model = make_model().to(device)
@@ -201,15 +254,21 @@ def train_return_model(make_model, Es, Rs, C, y, i_fit, i_val, device, seed=0, e
     yt = torch.from_numpy(y.astype(np.float32))
     pos = y[i_fit].mean()
     pos_w = torch.tensor((1 - pos) / max(pos, 1e-3), device=device)
+    fast = isinstance(Es, PaddedCalls)
+    Ct = torch.as_tensor(C, dtype=torch.float32, device=Es.X.device) if (fast and C is not None) else None
+    gen = None
+    if fast:
+        gen = torch.Generator(device=Es.X.device); gen.manual_seed(seed)
+    yt_dev = yt.to(device)
     best, state, bad = math.inf, None, 0
     for ep_ in range(epochs):
         model.train()
         perm = rng.permutation(i_fit)
         for k in range(0, len(perm), bs):
             idx = perm[k:k + bs]
-            x, m, r, c = _batch(Es, Rs, C, idx, max_len, True, rng, sent_dropout)
-            logit = model(x.to(device), m.to(device), r.to(device), c.to(device) if c is not None else None)
-            loss = F.binary_cross_entropy_with_logits(logit, yt[idx].to(device), pos_weight=pos_w)
+            x, m, r, c = _get_batch(Es, Rs, C, idx, max_len, True, rng, sent_dropout, device, gen, Ct)
+            logit = model(x, m, r, c)
+            loss = F.binary_cross_entropy_with_logits(logit, yt_dev[torch.as_tensor(idx, device=device)], pos_weight=pos_w)
             opt.zero_grad(); loss.backward()
             nn.utils.clip_grad_norm_(model.parameters(), 1.0); opt.step()
         lv = predict_logits(model, Es, Rs, C, i_val, device, max_len)
@@ -236,18 +295,33 @@ def _ctrl_matrix(df, controls, fit_idx):
 
 def walk_forward_nn(df: pd.DataFrame, Es, Rs, controls: list[str], first_test_year: int,
                     make_model, device=None, n_seeds: int = 3, train_kw: Optional[dict] = None,
-                    labels: Optional[np.ndarray] = None, verbose: bool = True) -> pd.DataFrame:
+                    labels: Optional[np.ndarray] = None, verbose: bool = True,
+                    cache_path: Optional[str] = None) -> pd.DataFrame:
     """
     For each test year Y: fit on years < Y-1, early-stop on year Y-1, predict Y;
     average logits over n_seeds. `labels` overrides the training labels (placebo).
+    `cache_path`: predictions are saved after every test year, and finished years are
+    skipped on the next run (survives a Colab disconnect).
+    Es may be a PaddedCalls object (fast GPU path); then Rs is ignored.
     """
     device = device or best_device()
     train_kw = train_kw or {}
     y_true = (df["car_5d"].values > 0).astype(int)
     y_train = y_true if labels is None else labels
     yr = df["year"].values
-    rows = []
+    rows, done = [], set()
+    if cache_path and os.path.exists(cache_path):
+        prev = pd.read_parquet(cache_path)
+        if len(prev) and set(prev["call_id"]) <= set(df["call_id"]):
+            pos = {c: i for i, c in enumerate(df["call_id"])}
+            prev["row"] = prev["call_id"].map(pos)
+            rows.append(prev[["row", "score"]])
+            done = set(prev["year"].unique())
+            if verbose:
+                print(f"  loaded cached years: {sorted(int(v) for v in done)}")
     for Y in sorted(y for y in np.unique(yr) if y >= first_test_year):
+        if Y in done:
+            continue
         i_fit, i_val, i_te = np.where(yr < Y - 1)[0], np.where(yr == Y - 1)[0], np.where(yr == Y)[0]
         if len(i_fit) < 100 or len(i_val) < 10 or len(i_te) == 0:
             continue
@@ -258,9 +332,13 @@ def walk_forward_nn(df: pd.DataFrame, Es, Rs, controls: list[str], first_test_ye
                                    seed=1000 * Y + s, **train_kw)
             logits += predict_logits(m, Es, Rs, C, i_te, device, train_kw.get("max_len", 256)) / n_seeds
         rows.append(pd.DataFrame({"row": i_te, "score": logits}))
+        if cache_path:
+            allp = pd.concat(rows, ignore_index=True)
+            pd.DataFrame({"call_id": df["call_id"].values[allp["row"].values], "year": yr[allp["row"].values],
+                          "score": allp["score"].values}).to_parquet(cache_path, index=False)
         if verbose:
             acc = ((logits > 0) == y_true[i_te]).mean()
-            print(f"  test {Y}: n={len(i_te):3d}  acc={acc:.3f}")
+            print(f"  test {Y}: n={len(i_te):3d}  acc={acc:.3f}", flush=True)
     return pd.concat(rows, ignore_index=True)
 
 
