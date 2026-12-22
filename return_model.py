@@ -222,6 +222,11 @@ def _batch(Es, Rs, C, idx, max_len, train, rng, sent_dropout):
     return x, mask, roles, c
 
 
+def _to_f32(a, device):
+    """numpy -> float32 tensor on device (Apple MPS has no float64)."""
+    return torch.from_numpy(np.ascontiguousarray(a, dtype=np.float32)).to(device)
+
+
 def _get_batch(Es, Rs, C, idx, max_len, train, rng, sent_dropout, device, gen=None, Ct=None):
     """Fast path for PaddedCalls (GPU indexing), slow path for lists of arrays."""
     if isinstance(Es, PaddedCalls):
@@ -235,7 +240,7 @@ def _get_batch(Es, Rs, C, idx, max_len, train, rng, sent_dropout, device, gen=No
 @torch.no_grad()
 def predict_logits(model, Es, Rs, C, idx, device, max_len=256, bs=64):
     model.eval()
-    Ct = torch.as_tensor(C, dtype=torch.float32, device=Es.X.device) if (isinstance(Es, PaddedCalls) and C is not None) else None
+    Ct = _to_f32(C, Es.X.device) if (isinstance(Es, PaddedCalls) and C is not None) else None
     out = []
     for i in range(0, len(idx), bs):
         x, m, r, c = _get_batch(Es, Rs, C, idx[i:i + bs], max_len, False, None, 0, device, None, Ct)
@@ -253,12 +258,15 @@ def train_return_model(make_model, Es, Rs, C, y, i_fit, i_val, device, seed=0, e
     opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=wd)
     yt = torch.from_numpy(y.astype(np.float32))
     pos = y[i_fit].mean()
-    pos_w = torch.tensor((1 - pos) / max(pos, 1e-3), device=device)
+    pos_w = torch.tensor(float((1 - pos) / max(pos, 1e-3)), dtype=torch.float32, device=device)
     fast = isinstance(Es, PaddedCalls)
-    Ct = torch.as_tensor(C, dtype=torch.float32, device=Es.X.device) if (fast and C is not None) else None
+    Ct = _to_f32(C, Es.X.device) if (fast and C is not None) else None
     gen = None
     if fast:
-        gen = torch.Generator(device=Es.X.device); gen.manual_seed(seed)
+        try:
+            gen = torch.Generator(device=Es.X.device); gen.manual_seed(seed)
+        except Exception:                                # some backends have no device generator
+            gen = None
     yt_dev = yt.to(device)
     best, state, bad = math.inf, None, 0
     for ep_ in range(epochs):

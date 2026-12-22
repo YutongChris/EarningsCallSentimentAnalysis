@@ -683,7 +683,12 @@ def make_panel(events: pd.DataFrame, sent: pd.DataFrame, cfg: Config,
     past_mean = g["all_tone"].transform(lambda x: x.shift(1).expanding().mean())
     df["tone_vs_hist"] = df["all_tone"] - past_mean
     if surprise is not None and len(surprise):
-        sp = surprise.sort_values("earn_date")
+        sp = surprise.copy()
+        # same datetime resolution on both sides (parquet files written by different
+        # pandas versions can come back as datetime64[us] vs datetime64[ns])
+        sp["earn_date"] = pd.to_datetime(sp["earn_date"]).astype("datetime64[ns]")
+        df["call_dt"] = pd.to_datetime(df["call_dt"]).astype("datetime64[ns]")
+        sp = sp.sort_values("earn_date")
         df = pd.merge_asof(df.sort_values("call_dt"), sp.rename(columns={"earn_date": "call_dt_s"}),
                            left_on="call_dt", right_on="call_dt_s", by="ticker",
                            direction="nearest", tolerance=pd.Timedelta(days=3))
