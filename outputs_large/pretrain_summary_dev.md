@@ -1,0 +1,3 @@
+Pre-training corpus: 6094 sentences (Twitter 4127, PhraseBank 1967); stage-1 val acc 94.6%.
+News articles (same 5 splits): news-only 78.0% ± 2.7% | pretrained only 75.8% | pretrain+finetune 78.8% ± 5.7% (paired diff +0.7%, wins 4/5).
+Earnings calls, new firms, <= 2023: in-sample t(car_5d) news-only 5.77 vs pretrain+finetune 5.87; OOS acc 55.0% vs 55.0%, IC +0.197 vs +0.190 (diff CI [-0.009, +0.010]).

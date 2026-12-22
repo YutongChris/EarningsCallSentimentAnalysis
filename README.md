@@ -79,10 +79,12 @@ the sentiment-MHA scorer and FinBERT.
 | `mha_sentiment_training.ipynb` | Trains and evaluates the MHA model (+ baselines, ablation), saves `models/mha_*.pt` |
 | `model_comparison.ipynb` | Scores the calls with FinBERT, MHA and the LLM; runs the same test battery for each |
 | `return_model.ipynb` | Return-supervised attention model: walk-forward vs baselines, placebo, attention by speaker |
+| `mha_pretraining.ipynb` | Two-stage training of the sentiment MHA (labelled sentences -> articles), same test splits; re-scores calls; dev/holdout comparison |
 | `return_model_large.ipynb` | ~100 firms / ~5,000 calls: replication on never-seen firms + return model at scale (Colab-ready) |
 | `ec_pipeline.py` | Data loading, speaker segmentation, scoring, event study, all statistical tests |
 | `mha_sentiment.py` | Embeddings, MHA / BiLSTM models, training, evaluation, call scorer |
 | `llm_sentiment.py` | Zero-shot LLM scorer |
+| `pretrain_sentiment.py` | Sentence corpora (PhraseBank, Twitter Financial News, FiQA), stage-1 pre-training, two-stage evaluation |
 | `return_model.py` | Call embeddings cache, return-supervised attention model, walk-forward, placebo, interpretability |
 | `smoke_test.py` | End-to-end test on synthetic data with a planted effect (no internet needed) |
 | `archive/` | Earlier exploratory notebooks |

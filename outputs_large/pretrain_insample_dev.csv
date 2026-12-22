@@ -1,0 +1,29 @@
+group,target,spec,n,coef,t
+new firms,car_5d,MHA news-only tone,3945,0.6595497268904599,5.7658855923767485
+new firms,car_5d,MHA pretrain+finetune tone,3945,0.6568799585531074,5.874126958206742
+new firms,car_5d,FinBERT tone,3945,0.5923863343020677,5.401718835806862
+new firms,car_5d,change: MHA news-only,3862,0.9638473607158023,8.59422411915677
+new firms,car_5d,change: MHA pretrain+finetune,3862,0.8928376247677401,8.308164610455345
+new firms,car_5d,analyst questions: news-only,3690,0.6355846338623471,6.088328994168302
+new firms,car_5d,analyst questions: pretrain+finetune,3690,0.6862454332011616,7.408813668945776
+new firms,car_open5,MHA news-only tone,2466,0.14274087578674216,1.8269616889168427
+new firms,car_open5,MHA pretrain+finetune tone,2466,0.18118098961347182,2.347485208084277
+new firms,car_open5,FinBERT tone,2466,0.11694230558314922,1.1947389657438183
+new firms,car_open5,change: MHA news-only,2414,0.24974180059373058,2.956909629572633
+new firms,car_open5,change: MHA pretrain+finetune,2414,0.2577426039076051,3.005337760008831
+new firms,car_open5,analyst questions: news-only,2307,0.06918610980354253,0.76569756928782
+new firms,car_open5,analyst questions: pretrain+finetune,2307,0.22348051249685227,2.3346026013934718
+all firms,car_5d,MHA news-only tone,4629,0.7028680942932265,6.154776060403122
+all firms,car_5d,MHA pretrain+finetune tone,4629,0.7121864133415915,6.3171696548479845
+all firms,car_5d,FinBERT tone,4629,0.6474059958550364,6.114468064195333
+all firms,car_5d,change: MHA news-only,4531,1.0359379681192402,8.942584603251202
+all firms,car_5d,change: MHA pretrain+finetune,4531,0.9668268666397944,8.772489198765598
+all firms,car_5d,analyst questions: news-only,4319,0.735035094486373,6.2752127849793045
+all firms,car_5d,analyst questions: pretrain+finetune,4319,0.7765819671997192,6.96186289337377
+all firms,car_open5,MHA news-only tone,3134,0.07310802009073719,0.9709156348486969
+all firms,car_open5,MHA pretrain+finetune tone,3134,0.09665012387456694,1.217955004024055
+all firms,car_open5,FinBERT tone,3134,0.08235449675721376,0.9641263696550604
+all firms,car_open5,change: MHA news-only,3067,0.21949929850782077,2.8479502861636723
+all firms,car_open5,change: MHA pretrain+finetune,3067,0.21821343559303993,2.888102715845745
+all firms,car_open5,analyst questions: news-only,2922,0.05292714675837604,0.6131016757701505
+all firms,car_open5,analyst questions: pretrain+finetune,2922,0.17281800870877054,1.8347035488137187
